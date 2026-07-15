@@ -24,8 +24,28 @@ from ktransformers.util.vendors import device_manager, get_device, to_device, GP
 
 try:
     from flash_attn import flash_attn_func
-except:
-    pass
+except Exception:
+    flash_attn_func = None
+
+
+def _mla_flash_attn_func(query_states, key_states, value_states, softmax_scale=None, causal=True):
+    """Use flash-attn if available; otherwise fall back to PyTorch SDPA."""
+    if flash_attn_func is not None:
+        return flash_attn_func(
+            query_states,
+            key_states,
+            value_states,
+            softmax_scale=softmax_scale,
+            causal=causal,
+        )
+    # flash_attn layout is (B, S, H, D); SDPA expects (B, H, S, D)
+    q = query_states.transpose(1, 2)
+    k = key_states.transpose(1, 2)
+    v = value_states.transpose(1, 2)
+    out = F.scaled_dot_product_attention(
+        q, k, v, scale=softmax_scale, is_causal=causal
+    )
+    return out.transpose(1, 2)
 from ktransformers.operators.triton_attention import decode_attention_fwd_grouped 
 from ktransformers.operators.triton_attention_prefill import context_attention_fwd
 import os
@@ -327,7 +347,7 @@ class KDeepseekV2Attention(BaseInjectedModule, DeepseekV2Attention):
             value_states = value_states.view(bsz, kv_seq_len, self.num_heads, self.v_head_dim)
             value_states_padded = torch.nn.functional.pad(value_states, [0, query_states.shape[-1] - value_states.shape[-1]], value=0)
 
-            attn_output = flash_attn_func(
+            attn_output = _mla_flash_attn_func(
                 query_states,
                 key_states,
                 value_states_padded,
@@ -501,7 +521,7 @@ class KDeepseekV2Attention(BaseInjectedModule, DeepseekV2Attention):
             value_states = value_states.view(bsz, kv_seq_len, self.num_heads, self.v_head_dim)
             value_states_padded = torch.nn.functional.pad(value_states, [0, query_states.shape[-1] - value_states.shape[-1]], value=0)
 
-            attn_output = flash_attn_func(
+            attn_output = _mla_flash_attn_func(
                 query_states,
                 key_states,
                 value_states_padded,

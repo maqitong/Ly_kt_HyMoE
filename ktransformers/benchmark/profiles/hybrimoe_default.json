@@ -1,0 +1,89 @@
+{
+  "model_name": "hybrimoe_default_fallback",
+  "timestamp": "2026-07-15T07:05:52.381469+00:00",
+  "fingerprint": "Intel64_Family_6_Model_151_Stepping_5__G_NVIDIA_T1000_8GB",
+  "note": "Derived from original HSS hard-coded coefs (cpu=1*tok+0.79 intercept, gpu=0.5, move=0.4179)",
+  "cpu_intercept_ms": 0.79,
+  "expert_cpu": [
+    {
+      "token_count": 1,
+      "avg_time_ms": 1.0
+    },
+    {
+      "token_count": 2,
+      "avg_time_ms": 2.0
+    },
+    {
+      "token_count": 4,
+      "avg_time_ms": 4.0
+    },
+    {
+      "token_count": 8,
+      "avg_time_ms": 8.0
+    },
+    {
+      "token_count": 16,
+      "avg_time_ms": 16.0
+    },
+    {
+      "token_count": 32,
+      "avg_time_ms": 32.0
+    },
+    {
+      "token_count": 64,
+      "avg_time_ms": 64.0
+    },
+    {
+      "token_count": 128,
+      "avg_time_ms": 128.0
+    },
+    {
+      "token_count": 256,
+      "avg_time_ms": 256.0
+    }
+  ],
+  "expert_gpu": [
+    {
+      "token_count": 1,
+      "avg_time_ms": 0.5
+    },
+    {
+      "token_count": 2,
+      "avg_time_ms": 0.5
+    },
+    {
+      "token_count": 4,
+      "avg_time_ms": 0.5
+    },
+    {
+      "token_count": 8,
+      "avg_time_ms": 0.5
+    },
+    {
+      "token_count": 16,
+      "avg_time_ms": 0.5
+    },
+    {
+      "token_count": 32,
+      "avg_time_ms": 0.5
+    },
+    {
+      "token_count": 64,
+      "avg_time_ms": 0.5
+    },
+    {
+      "token_count": 128,
+      "avg_time_ms": 0.5
+    },
+    {
+      "token_count": 256,
+      "avg_time_ms": 0.5
+    }
+  ],
+  "expert_weight_copy": {
+    "avg_ms": 0.41791011235117914,
+    "trials_ms": [
+      0.41791011235117914
+    ]
+  }
+}

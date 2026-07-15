@@ -23,7 +23,7 @@ from transformers import (
 )
 import json
 import fire
-from ktransformers.operators.experts import KExpertsCache
+from ktransformers.operators.experts import KExpertsCache, configure_scheduling, register_model_gates
 from ktransformers.optimize.optimize import optimize_and_load_gguf
 from ktransformers.models.modeling_deepseek import DeepseekV2ForCausalLM
 from ktransformers.models.modeling_qwen2_moe import Qwen2MoeForCausalLM
@@ -34,6 +34,7 @@ from ktransformers.util.utils import prefill_and_generate, get_compute_capabilit
 from ktransformers.server.config.config import Config
 from ktransformers.operators.flashinfer_wrapper import flashinfer_enabled
 from ktransformers.util.vendors import device_manager, get_device, to_device, GPUVendor
+from ktransformers.scheduling.monitor import ExpertSchedulingStatsRecorder
 
 custom_models = {
     "DeepseekV2ForCausalLM": DeepseekV2ForCausalLM,
@@ -67,12 +68,25 @@ def local_chat(
     force_think: bool = False,
     chunk_prefill_size: int = 8192,
     load_size: int = None,
-    prefetch_size: int = 0
+    prefetch_size: int = 0,
+    scheduler: str = "hss",
+    latency_profile: str | None = None,
+    record_expert_schedule: bool = False,
+    expert_schedule_log: str | None = None,
 ):
 
     torch.set_grad_enabled(False)
 
     Config().cpu_infer = cpu_infer
+
+    recorder = None
+    if record_expert_schedule or expert_schedule_log:
+        recorder = ExpertSchedulingStatsRecorder(output_path=expert_schedule_log)
+    configure_scheduling(
+        recorder=recorder,
+        scheduler=scheduler,
+        latency_profile=latency_profile,
+    )
 
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
     config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
@@ -120,6 +134,9 @@ def local_chat(
     config.load_size = load_size
     config.prefetch_size = prefetch_size
     optimize_and_load_gguf(model, optimize_config_path, gguf_path, config)
+    n_gates = register_model_gates(model)
+    if n_gates:
+        print(f"[scheduling] registered {n_gates} MoE gates for GatePredictor")
     
     try:
         model.generation_config = GenerationConfig.from_pretrained(model_path)
@@ -191,6 +208,11 @@ def local_chat(
             model, tokenizer, input_tensor.cuda(), max_new_tokens, use_cuda_graph, mode = mode, force_think = force_think, chunk_prefill_size = chunk_prefill_size,
         )
 
+    if recorder is not None:
+        recorder.print_hit_source()
+        print("[schedule] summary:", json.dumps(recorder.summary(), ensure_ascii=False, default=str)[:2000])
+        recorder.close()
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -199,15 +221,19 @@ if __name__ == "__main__":
     parser.add_argument("--gguf_path", type=str, default=None)
     parser.add_argument("--cache_size", type=int, default=None)
     parser.add_argument("--prefetch_size", type=int, default=None)
-    model_path = parser.parse_args().model_path
-    optimize_config_path = parser.parse_args().optimize_config_path
-    load_size = parser.parse_args().cache_size
-    prefetch_size = parser.parse_args().prefetch_size
-    gguf_path = parser.parse_args().gguf_path
+    parser.add_argument("--scheduler", type=str, default="hss", choices=["hss", "gpuonly", "fiddler", "pdscope"])
+    parser.add_argument("--latency_profile", type=str, default=None)
+    parser.add_argument("--record-expert-schedule", action="store_true")
+    parser.add_argument("--expert-schedule-log", type=str, default=None)
+    args = parser.parse_args()
     local_chat(
-        model_path=model_path,
-        optimize_config_path=optimize_config_path,
-        gguf_path=gguf_path,
-        load_size=load_size,
-        prefetch_size=prefetch_size,
+        model_path=args.model_path,
+        optimize_config_path=args.optimize_config_path,
+        gguf_path=args.gguf_path,
+        load_size=args.cache_size,
+        prefetch_size=args.prefetch_size if args.prefetch_size is not None else 0,
+        scheduler=args.scheduler,
+        latency_profile=args.latency_profile,
+        record_expert_schedule=args.record_expert_schedule,
+        expert_schedule_log=args.expert_schedule_log,
     )

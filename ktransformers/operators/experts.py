@@ -11,7 +11,7 @@ Copyright (c) 2024 by KVCache.AI, All Rights Reserved.
 '''
 
 import json
-from typing import Any, Union
+from typing import Any, Optional, Union
 import numpy as np
 import numpy.typing as npt
 from torch import Tensor, nn
@@ -36,6 +36,52 @@ from abc import ABC, abstractmethod
 from ktransformers.operators.linear import KLinearMarlin, KLinearTorch, KTransformersLinear
 import time
 from ktransformers.operators.cpuinfer import CPUInfer
+from ktransformers.scheduling.latency_model import ExpertLatencyModel, load_latency_model
+from ktransformers.scheduling.monitor import ExpertSchedulingStatsRecorder
+from ktransformers.scheduling.strategies import ExpertSchedulingStrategy, HSSStrategy, build_scheduler
+from ktransformers.scheduling.types import ScheduleInput
+
+# Module-level scheduling config applied when KExpertsCache initializes / via configure_scheduling().
+_SCHEDULING_CONFIG = {
+    "recorder": None,  # ExpertSchedulingStatsRecorder | None
+    "scheduler_name": "hss",
+    "latency_profile": None,  # path to profile JSON | None
+}
+
+
+def configure_scheduling(
+    recorder: Optional[ExpertSchedulingStatsRecorder] = None,
+    scheduler: str = "hss",
+    latency_profile: Optional[str] = None,
+):
+    """Configure scheduling before or after model load.
+
+    If KExpertsCache singleton already exists, updates it in place.
+    """
+    _SCHEDULING_CONFIG["recorder"] = recorder
+    _SCHEDULING_CONFIG["scheduler_name"] = scheduler or "hss"
+    _SCHEDULING_CONFIG["latency_profile"] = latency_profile
+    cache = getattr(KExpertsCache, "_instance", None)
+    if cache is not None and getattr(cache, "initialized", False):
+        cache.apply_scheduling_config()
+
+
+def register_model_gates(model) -> int:
+    """Walk model.layers and register each MoE gate for GatePredictor."""
+    from ktransformers.scheduling.predictor import register_layer_gate
+
+    root = model.model if hasattr(model, "model") else model
+    layers = getattr(root, "layers", None)
+    if layers is None:
+        return 0
+    n = 0
+    for layer in layers:
+        mlp = getattr(layer, "mlp", None)
+        gate = getattr(mlp, "gate", None) if mlp is not None else None
+        if gate is not None and hasattr(gate, "layer_idx"):
+            register_layer_gate(int(gate.layer_idx), gate)
+            n += 1
+    return n
 
 
 # class Base(BaseInjectedModule, ABC):
@@ -448,7 +494,7 @@ class KExpertsMarlin(KExpertsBase):
             id_counts = torch.tensor([1] * self.expert_num, dtype=torch.int64)
         load_idxs, unload_idxs, org_indexes = self.cache.get_expert_place(unique_selected_experts, self.layer_idx)
         cpu_idxs, gpu_idxs, cpu_indexes = self.cache.calc_experts(
-            load_idxs, unload_idxs, org_indexes, generate, id_counts
+            load_idxs, unload_idxs, org_indexes, generate, id_counts, layer_idx=self.layer_idx
         )
         self.cache.wait_prefetch()
         if not generate:
@@ -895,6 +941,39 @@ class KExpertsCache:
 
             self.score_aware_cache = KScoreAwareCache._instance
 
+            # LayerScore scheduling hooks (opt-in recorder; default HSS scheduler)
+            self.schedule_recorder = None  # type: Optional[ExpertSchedulingStatsRecorder]
+            self.latency_model = ExpertLatencyModel.default_hybrimoe_fallback()
+            self.scheduler = HSSStrategy(self.latency_model)
+            self.prefetch_requested = {}  # layer_idx -> set(expert_idx)
+            self.pending_preload = {}  # next_layer -> list[expert_idx] from last schedule
+            self.apply_scheduling_config()
+
+    def apply_scheduling_config(self):
+        """Apply module-level _SCHEDULING_CONFIG to this cache instance."""
+        self.schedule_recorder = _SCHEDULING_CONFIG.get("recorder")
+        profile = _SCHEDULING_CONFIG.get("latency_profile")
+        self.latency_model = load_latency_model(profile)
+        name = _SCHEDULING_CONFIG.get("scheduler_name") or "hss"
+        max_preload = self.prefetch_size if getattr(self, "prefetch_size", 0) else None
+        kwargs = {}
+        if name.lower() in ("pdscope", "prefetch_hybrid", "prefetchhybrid", "pd"):
+            kwargs["max_preload"] = max_preload
+        self.scheduler = build_scheduler(name, latency=self.latency_model, **kwargs)
+        if not hasattr(self, "pending_preload"):
+            self.pending_preload = {}
+
+    def maybe_adapt_r_hit(self):
+        """Push hit-source stats into PrefetchHybridStrategy for online r_hit."""
+        recorder = getattr(self, "schedule_recorder", None)
+        scheduler = getattr(self, "scheduler", None)
+        if recorder is None or scheduler is None:
+            return
+        if not hasattr(scheduler, "update_r_hit_from_counters"):
+            return
+        hs = recorder.hit_source
+        scheduler.update_r_hit_from_counters(hs.preload_hit, hs.preload_request)
+
     def initialize_free_memory_slots(self):
         # each device has continuous indices, allocated according to the number of experts
         free_memory_slots = {}
@@ -1029,14 +1108,27 @@ class KExpertsCache:
         unload_idxs = []
         device = self.layer2device[layer_idx]
         loaded_experts_keys = self.loaded_experts_idx[device][layer_idx].keys()
+        pref_req = self.prefetch_requested.get(layer_idx, set())
+        recorder = getattr(self, "schedule_recorder", None)
         for expert_idx in expert_idxs:
             expert_uid = expert_idx + layer_idx * self.expert_num_per_layer
             if expert_uid in loaded_experts_keys:
                 load_idxs.append(expert_idx)
                 self.fetch_hits += 1
+                if recorder is not None:
+                    # Resident: static hit, unless it was just prefetched into cache
+                    if expert_idx in pref_req:
+                        recorder.note_preload_hit()
+                    else:
+                        recorder.note_static_hit()
             else:
                 unload_idxs.append(expert_idx)
                 self.fetch_misses += 1
+                if recorder is not None:
+                    if expert_idx in pref_req:
+                        recorder.note_preload_hit()
+                    else:
+                        recorder.note_ondemand()
             if layer_idx in self.fetchs.keys():
                 if expert_uid in self.fetchs[layer_idx]:
                     self.hits += 1
@@ -1044,6 +1136,8 @@ class KExpertsCache:
                     self.misses += 1
         if layer_idx in self.fetchs.keys():
             self.fetchs[layer_idx] = []
+        if layer_idx in self.prefetch_requested:
+            self.prefetch_requested[layer_idx] = set()
 
         sorted_idxs = load_idxs + unload_idxs
         for expert_idx in sorted_idxs:
@@ -1060,18 +1154,49 @@ class KExpertsCache:
         else:
             return
         self.prefetching = True
-        experts = self.score_aware_cache.get_experts_to_prefetch(next_layer, self.prefetch_size)
-        for idx, expert_idx in enumerate(experts):
+
+        # Prefer bubble-driven preload list from last schedule decision (PDScope).
+        pending = None
+        if hasattr(self, "pending_preload"):
+            pending = self.pending_preload.pop(next_layer, None)
+
+        pref_list = []
+        if pending is not None:
+            expert_ids = [int(e) for e in pending]
+        elif getattr(getattr(self, "scheduler", None), "name", "") == "pdscope":
+            # PDScope owns prefetch; empty/missing pending => skip score fallback
+            self.prefetching = False
+            return
+        elif self.prefetch_size and self.prefetch_size > 0:
+            experts = self.score_aware_cache.get_experts_to_prefetch(next_layer, self.prefetch_size)
+            expert_ids = [
+                int(e.item()) if hasattr(e, "item") else int(e) for e in experts
+            ]
+        else:
+            self.prefetching = False
+            return
+
+        for idx, eid in enumerate(expert_ids):
+            if idx >= len(self.prefetch_lock):
+                break
             device = self.layer2device[next_layer]
-            expert_uid = expert_idx.item() + next_layer * self.expert_num_per_layer #原版没有item，在prefetch时会出错
+            expert_uid = eid + next_layer * self.expert_num_per_layer
+            pref_list.append(eid)
             self.fetchs[next_layer] = self.loaded_experts_idx[device][next_layer].keys()
-            if not expert_uid in self.loaded_experts_idx[device][next_layer].keys():
+            if expert_uid not in self.loaded_experts_idx[device][next_layer].keys():
+                self.prefetch_requested.setdefault(next_layer, set()).add(eid)
                 self.load_expert_weights(
                     expert_uid,
                     non_blocking=True,
                     loading_lock=self.prefetch_lock[idx],
                     stream=self.prefetch_stream,
                 )
+        recorder = getattr(self, "schedule_recorder", None)
+        if recorder is not None and pref_list:
+            recorder.record_prefetch(layer=next_layer, experts=pref_list)
+        # Adapt PDScope r_hit after each prefetch round when recorder is on
+        if hasattr(self, "maybe_adapt_r_hit"):
+            self.maybe_adapt_r_hit()
 
     def wait_prefetch(self):
         for lock in self.prefetch_lock:
@@ -1125,80 +1250,154 @@ class KExpertsCache:
         loading_lock = [torch.cuda.Event() for _ in range(3)]
         self.load_expert_weights(expert_uid, init=True, loading_lock=loading_lock)
 
-    def calc_experts(self, load_idxs, unload_idxs, org_indexes, generate, id_counts):
+    def calc_experts(self, load_idxs, unload_idxs, org_indexes, generate, id_counts, layer_idx: int = -1):
+        """Schedule CPU/GPU expert split.
+
+        HybriMoE naming: load_idxs = already resident on GPU; unload_idxs = need load.
+        """
         all_idxs = load_idxs + unload_idxs
-        if not generate:
-            return [], all_idxs, org_indexes
-        else:
+        phase = "decode" if generate else "prefill"
+        scheduler = getattr(self, "scheduler", None)
+        if scheduler is None:
+            # Fallback to legacy path before scheduling was wired
+            if not generate:
+                return [], all_idxs, org_indexes
             return self.HSS(load_idxs, unload_idxs, id_counts)
 
-    # HybridSchedulingStrategy
-    def HSS(self, load_experts, unload_experts, id_counts):
-        gpu_total_time = 0
-        cpu_total_time = 0
-        move_total_time = 0
-        gpu_queue = []
-        cpu_queue = []
-        original_gpu_queue = []
-        original_cpu_queue = []
-
-        # sort load_experts by token_num
-        load_experts_sorted = sorted(load_experts, key=lambda idx: id_counts[idx], reverse=True)
-        # sort unload_experts by token_num
-        unload_experts_sorted = sorted(unload_experts, key=lambda idx: id_counts[idx], reverse=True)
-        sorted_experts = load_experts_sorted + unload_experts_sorted
-
-        while sorted_experts:
-            first_idx = sorted_experts[0]
-            last_idx = sorted_experts[-1]
-            is_move = first_idx in unload_experts
-            gpu_time, intercept = self.model_gpu_time(id_counts[first_idx])
-            if len(gpu_queue) == 0:
-                gpu_time += intercept
-            cpu_time, intercept = self.model_cpu_time(id_counts[last_idx])
-            if len(cpu_queue) == 0:
-                cpu_time += intercept
-            if is_move:
-                move_time = self.model_move_time()
-                if move_total_time + move_time > gpu_total_time:
-                    gpu_time += move_total_time + move_time - gpu_total_time
-            if gpu_total_time + gpu_time <= cpu_total_time + cpu_time:
-                if is_move:
-                    move_total_time += move_time
-                gpu_total_time += gpu_time
-                gpu_queue.append(first_idx)
-                original_gpu_queue.append(
-                    load_experts.index(first_idx) if first_idx in load_experts else unload_experts.index(first_idx)
+        # Next-layer residency + fused gate/score future prediction for PDScope
+        next_layer_pred = None
+        next_resident = set()
+        if layer_idx >= 0 and layer_idx + 1 < len(self.load_size):
+            next_layer = layer_idx + 1
+            device = self.layer2device[next_layer]
+            for uid in list(self.loaded_experts_idx[device][next_layer].keys()):
+                next_resident.add(int(uid - next_layer * self.expert_num_per_layer))
+            next_resident |= set(self.prefetch_requested.get(next_layer, set()))
+            try:
+                from ktransformers.scheduling.predictor import (
+                    fuse_candidates,
+                    peek_pending_gate_pred,
+                    predict_from_priority_scores,
                 )
-                sorted_experts.pop(0)
+
+                top_k = max(int(getattr(self, "prefetch_size", 0) or 0), 16)
+                score_pred = predict_from_priority_scores(
+                    self.score_aware_cache.priority_scores,
+                    layer_idx,
+                    self.expert_num_per_layer,
+                    top_k=top_k,
+                )
+                gate_pred = peek_pending_gate_pred(layer_idx)
+                # Prefer gate (LayerScope) while keeping score as backup/fusion
+                next_layer_pred = fuse_candidates(
+                    score_ranked=score_pred,
+                    gate_ranked=gate_pred,
+                    w=0.3,
+                    top_k=max(top_k, 16),
+                )
+            except Exception:
+                next_layer_pred = None
+
+        inp = ScheduleInput(
+            layer_idx=layer_idx,
+            phase=phase,
+            active_experts=list(all_idxs),
+            id_counts=id_counts,
+            resident=set(load_idxs),
+            to_load=set(unload_idxs),
+            # For PDScope, prefetching carries next-layer already-on-GPU / in-flight experts
+            prefetching=next_resident,
+            next_layer_pred=next_layer_pred,
+            latency=getattr(self, "latency_model", None),
+        )
+        out = scheduler.decide(inp)
+
+        # Stash bubble-driven preload only for PDScope; other strategies keep score top-k prefetch
+        if not hasattr(self, "pending_preload"):
+            self.pending_preload = {}
+        if layer_idx >= 0 and layer_idx + 1 < len(self.load_size):
+            if getattr(scheduler, "name", "") == "pdscope":
+                self.pending_preload[layer_idx + 1] = list(out.preload_experts or [])
             else:
-                cpu_total_time += cpu_time
-                cpu_queue.append(last_idx)
-                original_cpu_queue.append(
-                    load_experts.index(last_idx) if last_idx in load_experts else unload_experts.index(last_idx)
-                )
-                sorted_experts.pop(-1)
+                self.pending_preload.pop(layer_idx + 1, None)
 
-        return cpu_queue, gpu_queue, original_cpu_queue + original_gpu_queue
+        # Weight indices into original expert_ids / routing weights (not load/unload list positions)
+        all_ordered = list(load_idxs) + list(unload_idxs)
+        pos = {}
+        for i, e in enumerate(all_ordered):
+            pos[e] = org_indexes[i] if i < len(org_indexes) else i
+        ordered = list(out.cpu_experts) + list(out.gpu_experts)
+        weight_indexes = [pos.get(e, 0) for e in ordered]
+
+        recorder = getattr(self, "schedule_recorder", None)
+        if recorder is not None:
+            idc = None
+            try:
+                idc = {
+                    int(e): int(id_counts[e].item() if hasattr(id_counts[e], "item") else id_counts[e])
+                    for e in all_idxs
+                }
+            except Exception:
+                idc = None
+            recorder.record_schedule(
+                strategy=out.strategy or getattr(scheduler, "name", "unknown"),
+                layer=layer_idx,
+                phase=phase,
+                reason=out.reason or phase,
+                active_experts=all_idxs,
+                cpu_experts=out.cpu_experts,
+                gpu_experts=out.gpu_experts,
+                preload_experts=out.preload_experts,
+                resident=list(load_idxs),
+                to_load=list(unload_idxs),
+                id_counts=idc,
+                extra={"next_layer_pred": next_layer_pred, "next_resident": list(next_resident)},
+            )
+
+        return out.cpu_experts, out.gpu_experts, weight_indexes
+
+    # HybridSchedulingStrategy (kept for regression / direct calls)
+    def HSS(self, load_experts, unload_experts, id_counts):
+        strategy = getattr(self, "scheduler", None)
+        if isinstance(strategy, HSSStrategy):
+            out = strategy.decide(
+                ScheduleInput(
+                    layer_idx=-1,
+                    phase="decode",
+                    active_experts=list(load_experts) + list(unload_experts),
+                    id_counts=id_counts,
+                    resident=set(load_experts),
+                    to_load=set(unload_experts),
+                    latency=self.latency_model,
+                )
+            )
+            return out.cpu_experts, out.gpu_experts, out.org_indexes
+        # Inline legacy copy using latency_model
+        hss = HSSStrategy(getattr(self, "latency_model", ExpertLatencyModel.default_hybrimoe_fallback()))
+        out = hss.decide(
+            ScheduleInput(
+                layer_idx=-1,
+                phase="decode",
+                active_experts=list(load_experts) + list(unload_experts),
+                id_counts=id_counts,
+                resident=set(load_experts),
+                to_load=set(unload_experts),
+                latency=hss.latency,
+            )
+        )
+        return out.cpu_experts, out.gpu_experts, out.org_indexes
 
     def model_cpu_time(self, token_num):
-        # need to be tested
-        # deepseek 1 * token_num
-        # mixtral 0.2 * token_num
-        # qwen2 0.8 * token_num
-        coef = "1 * {token_num}"
-        intercept = 0.79
-        return eval(coef.format(token_num=token_num)), intercept
+        lm = getattr(self, "latency_model", None) or ExpertLatencyModel.default_hybrimoe_fallback()
+        return lm.cpu_with_intercept(token_num)
 
     def model_gpu_time(self, token_num):
-        # need to be tested
-        coef = "0.5"
-        intercept = 0  # shared_experts
-        return eval(coef.format(token_num=token_num)), intercept
+        lm = getattr(self, "latency_model", None) or ExpertLatencyModel.default_hybrimoe_fallback()
+        return lm.gpu_with_intercept(token_num)
 
     def model_move_time(self):
-        # need to be tested
-        return 0.41791011235117914
+        lm = getattr(self, "latency_model", None) or ExpertLatencyModel.default_hybrimoe_fallback()
+        return lm.transfer()
 
     # 11.1
     def add_time(self, x, time):
@@ -1423,6 +1622,24 @@ class KDeepseekV2MoE(BaseInjectedModule, DeepseekV2MoE):
         identity = hidden_states
         orig_shape = hidden_states.shape
         sequence_length = orig_shape[1]
+
+        # Register this layer's gate for next-layer GatePredictor
+        layer_idx = getattr(getattr(self, "gate", None), "layer_idx", None)
+        if layer_idx is not None:
+            try:
+                from ktransformers.scheduling.predictor import (
+                    predict_from_next_gate,
+                    register_layer_gate,
+                    set_pending_gate_pred,
+                )
+
+                register_layer_gate(int(layer_idx), self.gate)
+                # Predict next layer experts from current hidden (LayerScope-style)
+                gate_pred = predict_from_next_gate(hidden_states, int(layer_idx))
+                set_pending_gate_pred(int(layer_idx), gate_pred)
+            except Exception:
+                pass
+
         topk_idx, topk_weight, aux_loss = self.gate(hidden_states)
         hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
         

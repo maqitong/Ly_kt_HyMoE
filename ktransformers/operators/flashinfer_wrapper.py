@@ -14,7 +14,8 @@ try:
     flashinfer_enabled = True
     print("found flashinfer")
     
-except ImportError:
+except Exception:
+    flashinfer_enabled = False
     print("flashinfer not found, use triton for linux")
 
 import math
